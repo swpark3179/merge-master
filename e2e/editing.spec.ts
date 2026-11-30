@@ -347,7 +347,7 @@ test("남의 행 '누구나 편집'이면 남의 행 입력 칸도 내 칸처럼
   try {
     await expect(cell(a, 9, H)).not.toHaveClass(/deco-others/);
     expect(await bg(9, H)).toBe(mine);
-    await expect(cell(a, 9, F)).toHaveClass(/deco-missing/); // 내가 채울 수 있는 필수 빈칸
+    await expect(cell(a, 11, F)).toHaveClass(/deco-missing/); // 내가 채울 수 있는 필수 빈칸
     await expect(cell(a, 9, D)).toHaveClass(/deco-locked/); // 입력 금지 칸은 빗금 그대로
   } finally {
     await request.post("/__dev/config", { data: { othersRows: "readOnly" } });
