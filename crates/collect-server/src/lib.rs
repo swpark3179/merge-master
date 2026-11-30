@@ -276,7 +276,7 @@ async fn dev_unlock(Picked(session): Picked, Json(req): Json<DevName>) -> Respon
     dev_result(session.unlock(&req.name).await.map(|_| "ok"))
 }
 
-/// 설정 일부 바꾸기(E2E: 마감 지나기, 서식 정책).
+/// 설정 일부 바꾸기(E2E: 마감 지나기, 서식 정책, 남의 행).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DevConfig {
@@ -294,7 +294,10 @@ struct DevConfig {
     /// 마감 시각이 되면(읽기 전용 / 공유 닫기, 모든 시트 공통).
     #[serde(default)]
     deadline_action: Option<collect_core::config::DeadlineAction>,
-    /// 서식 정책·행 추가·크기 조절을 바꿀 시트(기본 첫 시트). 마감은 모든 시트가 같다.
+    /// 남의 행(읽기 전용 / 숨김 / 누구나 편집).
+    #[serde(default)]
+    others_rows: Option<collect_core::config::OthersRows>,
+    /// 서식 정책·행 추가·크기 조절·남의 행을 바꿀 시트(기본 첫 시트). 마감은 모든 시트가 같다.
     #[serde(default)]
     sheet: usize,
 }
@@ -320,6 +323,9 @@ async fn dev_config(Picked(session): Picked, Json(req): Json<DevConfig>) -> Resp
             }
             if let Some(on) = req.resize {
                 config.permissions.resize = on;
+            }
+            if let Some(o) = req.others_rows {
+                config.permissions.others_rows = o;
             }
             s.changed();
             Ok("ok")

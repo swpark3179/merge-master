@@ -352,6 +352,12 @@ export function Workspace({ s }: { s: SessionState }) {
     () => myRowsOf(model, flags, sv.rowOwner, w.color, sv.permissions.othersRows === "editable"),
     [model, flags, sv.rowOwner, w.color, sv.permissions.othersRows],
   );
+  // 회색(남의 행)은 그 행에 내가 입력할 칸이 있는지로 정한다. '누구나 편집' 모드의 myRows는 '내 담당만' 필터용(담당자
+  // 열)이라 그대로 쓰면 입력할 수 있는 남의 행·담당자 없는 행까지 회색이 된다.
+  const editableRows = useMemo(
+    () => (sv.permissions.othersRows === "editable" ? myRowsOf(model, flags, sv.rowOwner, w.color) : myRows),
+    [model, flags, sv.rowOwner, w.color, sv.permissions.othersRows, myRows],
+  );
   const myRowCount = useMemo(() => myRows.reduce((n, x) => n + x, 0), [myRows]);
   // 필터는 걸 때 한 번 계산한다(입력하는 동안 행이 사라지지 않게).
   const hidden = useMemo(() => filteredOut(model, flags, myRows, filter), [model, flags, myRows, filter]);
@@ -1087,7 +1093,7 @@ export function Workspace({ s }: { s: SessionState }) {
     const f = flags[i] ?? 0;
     if (f & FLAG.HEADER) return undefined;
     const cls: string[] = [];
-    if (!myRows[r]) cls.push("deco-others");
+    if (!editableRows[r]) cls.push("deco-others");
     else if (!(f & FLAG.INPUT)) cls.push("deco-locked");
     else if (!(f & FLAG.MINE)) cls.push("deco-others");
     const v = model.cells[i]?.v;

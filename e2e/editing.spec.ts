@@ -335,6 +335,25 @@ test("서식 허용이면 글자색·맞춤도 바꾼다", async ({ browser, req
   }
 });
 
+test("남의 행 '누구나 편집'이면 남의 행 입력 칸도 내 칸처럼 흰 바탕으로 보인다", async ({ browser, request }) => {
+  const a = await open(browser, "한지우");
+  const D = 3;
+  const bg = (r: number, c: number) => cell(a, r, c).evaluate((el) => getComputedStyle(el).backgroundColor);
+  // 읽기 전용(개발 서버 기본)이면 남의 행(최도윤 7–11)은 회색, 내 행(22–26)과 다르다.
+  await expect(cell(a, 9, H)).toHaveClass(/deco-others/);
+  const mine = await bg(23, H);
+  expect(await bg(9, H)).not.toBe(mine);
+  expect((await request.post("/__dev/config", { data: { othersRows: "editable" } })).ok()).toBe(true);
+  try {
+    await expect(cell(a, 9, H)).not.toHaveClass(/deco-others/);
+    expect(await bg(9, H)).toBe(mine);
+    await expect(cell(a, 11, F)).toHaveClass(/deco-missing/); // 내가 채울 수 있는 필수 빈칸
+    await expect(cell(a, 9, D)).toHaveClass(/deco-locked/); // 입력 금지 칸은 빗금 그대로
+  } finally {
+    await request.post("/__dev/config", { data: { othersRows: "readOnly" } });
+  }
+});
+
 test("취소 행: 상단 토글로 행 전체를 취소 표시하면 모두에게 보이고 필수 칸에서 빠진다", async ({ browser }) => {
   const a = await open(browser, "오세린");
   const b = await open(browser, "최도윤");
