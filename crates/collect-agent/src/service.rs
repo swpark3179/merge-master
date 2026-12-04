@@ -7,6 +7,7 @@ use agent_protocol::{Created, PendingPerson, ServiceState, ServiceStatus};
 use collect_server::{RecalcStatus, SessionHandle};
 
 use crate::record::{Progress, RESULT_FILE, Record, STORE_FILE};
+use crate::save_watch::SaveRun;
 
 pub struct Service {
     pub id: String,
@@ -15,6 +16,8 @@ pub struct Service {
     /// 서비스 중·저장 전이면 있다(끝나면 놓는다).
     session: Mutex<Option<SessionHandle>>,
     recalc: Mutex<RecalcStatus>,
+    /// 하고 있는 엑셀 저장의 진행(메모리 — [`crate::save_watch`]).
+    run: Mutex<Option<SaveRun>>,
     /// 저장은 한 번에 하나.
     pub(crate) saving: tokio::sync::Mutex<()>,
     /// 관리자 연결의 쓰기(읽기 잠금)와 저장할 내용 뜨기(쓰기 잠금)가 겹치지 않게.
@@ -38,6 +41,7 @@ impl Service {
             record: Mutex::new(record),
             session: Mutex::new(session),
             recalc: Mutex::new(RecalcStatus::None),
+            run: Mutex::new(None),
             saving: tokio::sync::Mutex::new(()),
             edits: tokio::sync::RwLock::new(()),
         })
@@ -74,6 +78,24 @@ impl Service {
         let r = self.record.lock().unwrap();
         let (a, b) = (r.manifest.token.as_bytes(), token.as_bytes());
         a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+
+    /// 하고 있는 엑셀 저장의 진행.
+    pub fn save_run(&self) -> Option<SaveRun> {
+        self.run.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_run(&self, run: Option<SaveRun>) {
+        *self.run.lock().unwrap() = run;
+    }
+
+    /// 하고 있는 저장의 진행을 고친다(없으면 그만). 고친 것을 돌려준다.
+    pub(crate) fn update_run(&self, f: impl FnOnce(&mut SaveRun)) -> Option<SaveRun> {
+        let mut run = self.run.lock().unwrap();
+        run.as_mut().map(|r| {
+            f(r);
+            r.clone()
+        })
     }
 
     pub(crate) fn set_recalc(&self, status: RecalcStatus) {
@@ -127,6 +149,7 @@ impl Service {
         let snap = session.as_ref().map(SessionHandle::snapshot);
         let last = r.last.unwrap_or_default();
         let running = r.state == ServiceState::Running;
+        let run = self.save_run();
         let (urls, list_urls) =
             if running { ((view.urls)(&r.slug), (view.urls)("")) } else { (Vec::new(), Vec::new()) };
         ServiceStatus {
@@ -164,6 +187,9 @@ impl Service {
             last_error: r.last_error.clone(),
             last_chat_ms: session.as_ref().and_then(|s| s.comms().chat.last().map(|c| c.at_ms)),
             created_at_ms: r.created_at_ms,
+            save_started_ms: run.as_ref().and_then(|x| x.started_ms),
+            save_step: run.as_ref().map(|x| x.step),
+            save_slow: run.is_some_and(|x| x.slow),
         }
     }
 }

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_protocol::{
-    AgentInfo, Created, FolderList, HandoffManifest, OutputTarget, PROTOCOL, Package, ServiceState, ServiceStatus,
-    StatusItem,
+    AgentInfo, Created, FolderList, HandoffManifest, OutputTarget, PROTOCOL, Package, SaveStep, ServiceState,
+    ServiceStatus, StatusItem,
 };
 use chrono::NaiveDateTime;
 use collect_agent::{FakeEngine, Running, StartOptions};
@@ -66,6 +66,11 @@ impl Env {
     }
 
     async fn start(&self) -> Running {
+        self.start_with(|_| {}).await
+    }
+
+    /// 시작 옵션을 더 고쳐 시작한다.
+    async fn start_with(&self, f: impl FnOnce(&mut StartOptions)) -> Running {
         let mut opts = StartOptions::new(self.data.clone(), self.engine.clone());
         opts.bind = "127.0.0.1".parse().unwrap();
         opts.port = Some(0);
@@ -73,6 +78,7 @@ impl Env {
         opts.clock = Arc::new(move || *clock.lock().unwrap());
         opts.retry_delay = Duration::ZERO;
         opts.ticker = false;
+        f(&mut opts);
         collect_agent::start(opts).await.unwrap()
     }
 
@@ -1072,5 +1078,150 @@ async fn a_backup_can_be_saved_as_a_workbook() {
     let e = running.agent.export_backup("svc-y", &name, env.base().join("y.xlsx")).await.unwrap_err();
     assert_eq!(e.status, 409);
     assert!(e.message.contains("Excel"), "{}", e.message);
+    running.stop().await;
+}
+
+// ------------------------------------------------------------------ 트레이 목록·저장 감시
+
+fn tray_ids(running: &Running) -> Vec<String> {
+    running.agent.tray_overview().into_iter().map(|o| o.id).collect()
+}
+
+#[tokio::test]
+async fn finished_services_leave_the_tray_list_after_a_day() {
+    let env = Env::new("tray-list");
+    let running = env.start().await;
+    let port = running.port();
+    for (id, slug) in [("svc-t", "t"), ("svc-u", "u")] {
+        let p = package(&env.data, id, slug, &format!("{slug}.xlsx")).await;
+        assert_eq!(create(port, &p).await.status, 200);
+    }
+    // 10/20 10:00에 저장 없이 끝낸다. 다른 하나는 마감(10/20 18:00)이 지나 다음 날 09:59에 저장하고 끝난다.
+    assert_eq!(finish(port, "svc-t", "svc-t-token", false).await.status, 200);
+    assert_eq!(tray_ids(&running), ["svc-t", "svc-u"]);
+    let mut changes = running.agent.subscribe();
+    tick_at(&env, &running, "2026-10-21T09:59").await;
+    assert_eq!(until(port, "svc-u", "svc-u-token", ServiceState::Done).await.state, ServiceState::Done);
+    assert_eq!(tray_ids(&running), ["svc-t", "svc-u"], "끝난 지 하루가 되기 전에는 보인다");
+    changes.mark_unchanged();
+
+    // 끝난 지 24시간: 트레이 목록에서 빠지고 메뉴를 다시 그리게 한 번 알린다.
+    tick_at(&env, &running, "2026-10-21T10:00").await;
+    assert_eq!(tray_ids(&running), ["svc-u"]);
+    assert!(changes.has_changed().unwrap());
+    changes.mark_unchanged();
+    tick_at(&env, &running, "2026-10-21T10:01").await;
+    assert!(!changes.has_changed().unwrap(), "빠질 때 한 번만 알린다");
+
+    // 관리 API·전체 목록은 그대로(관리자 앱은 계속 상태를 받는다).
+    assert_eq!(running.agent.overview().len(), 2);
+    assert_eq!(status(port, "svc-t", "svc-t-token").await.status.unwrap().state, ServiceState::Cancelled);
+    // 늦지도 실패하지도 않은 저장은 진단 로그를 남기지 않는다.
+    assert!(!running.agent.diag_log_path("svc-u").exists());
+    assert!(running.agent.overview().iter().all(|o| o.diag_log.is_none() && !o.save_slow && o.save_step.is_none()));
+
+    tick_at(&env, &running, "2026-10-22T09:59").await;
+    assert!(tray_ids(&running).is_empty());
+    running.stop().await;
+}
+
+/// 진단 로그에 `text`가 나올 때까지 기다려 읽는다.
+async fn diag_log_with(running: &Running, id: &str, text: &str) -> String {
+    let path = running.agent.diag_log_path(id);
+    for _ in 0..250 {
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        if log.contains(text) {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("진단 로그에 ‘{text}’가 없습니다:\n{}", std::fs::read_to_string(&path).unwrap_or_default());
+}
+
+#[tokio::test]
+async fn a_slow_save_is_flagged_and_logged() {
+    let env = Env::new("slow-save");
+    let running = env
+        .start_with(|o| {
+            o.slow_after = Duration::from_millis(100);
+            o.diag_every = Duration::from_millis(100);
+        })
+        .await;
+    let port = running.port();
+    let p = package(&env.data, "svc-s", "s", "s.xlsx").await;
+    assert_eq!(create(port, &p).await.status, 200);
+
+    // 엔진이 통합문서를 여는 데서 멈춘다(DRM 로그인이 안 된 PC처럼).
+    env.engine.hold(true);
+    env.clock.set("2026-10-20T18:00");
+    let saves = running.agent.tick();
+    let mut slow = None;
+    for _ in 0..250 {
+        let s = status(port, "svc-s", "svc-s-token").await.status.unwrap();
+        if s.save_slow {
+            slow = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = slow.expect("저장 지연으로 알린다");
+    assert_eq!(s.state, ServiceState::Saving);
+    assert_eq!(s.save_step, Some(SaveStep::Open));
+    assert!(s.save_started_ms.is_some());
+    let o = running.agent.tray_overview().into_iter().find(|o| o.id == "svc-s").unwrap();
+    assert!(o.save_slow);
+    assert_eq!(o.save_step, Some(SaveStep::Open));
+
+    // 지연된 때부터 진단 로그: 까닭, 단계 기록, 스냅숏(엔진이 살핀 것·원본 형식·저장할 파일), 간격마다 다시.
+    let log = diag_log_with(&running, "svc-s", "진단 #2").await;
+    assert!(log.contains("오래 끝나지 않아 진단 로그를 남깁니다"), "{log}");
+    assert!(log.contains("단계: 통합문서를 여는 중"), "{log}");
+    assert!(log.contains("시험용 엔진"), "{log}");
+    assert!(log.contains("원본: source.xlsx"), "{log}");
+    assert!(log.contains("DRM으로 암호화된 파일일 수 있습니다"), "시험 원본은 zip이 아니다: {log}");
+    assert!(log.contains("저장할 파일: 아직 없음"), "{log}");
+    assert_eq!(o.diag_log, Some(running.agent.diag_log_path("svc-s")));
+
+    // 풀리면 저장하고 끝낸다: 지연 표시는 지우고 결과를 적는다. 프로세스 목록은 처음 한 번만.
+    env.engine.hold(false);
+    for h in saves {
+        h.await.unwrap();
+    }
+    let s = status(port, "svc-s", "svc-s-token").await.status.unwrap();
+    assert_eq!(s.state, ServiceState::Done);
+    assert!(!s.save_slow && s.save_step.is_none() && s.save_started_ms.is_none());
+    let log = diag_log_with(&running, "svc-s", "저장했습니다").await;
+    assert_eq!(log.matches("실행 중인 프로세스").count(), 1, "{log}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_save_starts_a_diagnostic_log_for_the_next_tries() {
+    let env = Env::new("save-diag-fail");
+    let running = env.start().await;
+    let port = running.port();
+    let p = package(&env.data, "svc-x", "x", "x.xlsx").await;
+    assert_eq!(create(port, &p).await.status, 200);
+
+    // 첫 시도가 실패하면 그 자리에서 진단 로그를 남긴다(지연 전이라도).
+    env.engine.fail_next(1);
+    tick_at(&env, &running, "2026-10-20T18:00").await;
+    let s = status(port, "svc-x", "svc-x-token").await.status.unwrap();
+    assert_eq!((s.state, s.attempts), (ServiceState::Saving, 1));
+    assert!(!s.save_slow);
+    let log = diag_log_with(&running, "svc-x", "다음 저장 시도부터는").await;
+    assert!(log.contains("실패해 진단 로그를 남깁니다"), "{log}");
+    assert!(log.contains("저장 시도 1번째"), "{log}");
+    assert!(log.contains("시험용 저장 실패"), "{log}");
+    assert!(log.contains("진단 #1"), "{log}");
+    assert!(!log.contains("앞 시도가 실패해"), "{log}");
+
+    // 다음 시도는 처음부터 남긴다(같은 파일에 이어 쓴다).
+    tick_at(&env, &running, "2026-10-20T18:01").await;
+    assert_eq!(status(port, "svc-x", "svc-x-token").await.status.unwrap().state, ServiceState::Done);
+    let log = diag_log_with(&running, "svc-x", "저장했습니다").await;
+    assert!(log.contains("앞 시도가 실패해 이번 시도는 처음부터 진단 로그를 남깁니다"), "{log}");
+    assert!(log.contains("저장 시도 2번째"), "{log}");
+    assert!(log.find("시험용 저장 실패").unwrap() < log.find("저장했습니다").unwrap());
     running.stop().await;
 }

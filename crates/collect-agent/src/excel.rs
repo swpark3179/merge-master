@@ -3,7 +3,8 @@
 //! 그대로이고, 10분이 넘으면 저장 프로세스와 그 Excel을 끝내고 실패로 친다. 저장은 한 번에 하나씩(여러 서비스의 마감이
 //! 겹쳐도 Excel은 하나만 뜬다). 이 PC 사용자의 Excel에는 열지 않는다.
 //!
-//! 저장 프로세스는 표준 출력에 한 줄 JSON([`WorkerMsg`])으로 알린다: 띄운 Excel의 프로세스 번호, 끝나면 결과.
+//! 저장 프로세스는 표준 출력에 한 줄 JSON([`WorkerMsg`])으로 알린다: 띄운 Excel의 프로세스 번호, 저장 단계, 끝나면 결과.
+//! 에이전트는 받은 것을 [`SaveEvent`]로 넘겨 상태·진단 로그에 쓴다([`crate::save_watch`]). 진단 스냅숏은 [`crate::probe`].
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,13 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use agent_protocol::SaveStep;
 use agent_protocol::save_data::SaveData;
-use excel_com::ExcelThread;
+use excel_com::{ExcelThread, SaveProgress, SaveStage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Semaphore, watch};
 
-use crate::engine::{Engine, EngineFuture, SaveJob};
+use crate::engine::{Engine, EngineFuture, Probe, ProbeTarget, SaveEvent, SaveJob};
 
 /// 저장 프로세스로 띄울 때의 첫 인자(`--save-worker <취합 데이터> <원본> <저장할 파일>`).
 pub const WORKER_ARG: &str = "--save-worker";
@@ -34,6 +36,10 @@ enum WorkerMsg {
     /// 저장에 쓸 숨은 Excel을 띄웠다.
     Excel {
         pid: u32,
+    },
+    /// 저장 단계가 바뀌었다.
+    Step {
+        step: SaveStep,
     },
     Saved {
         path: String,
@@ -107,6 +113,15 @@ impl Engine for ExcelEngine {
             let _ = tokio::time::timeout(SHUTDOWN_WAIT, active.wait_for(|n| *n == 0)).await;
         })
     }
+
+    fn probe(&self, target: ProbeTarget) -> EngineFuture<Probe> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::probe::snapshot(target)).await.unwrap_or_else(|e| Probe {
+                excel_cpu_ms: None,
+                lines: vec![format!("진단 스냅숏을 뜰 수 없습니다: {e}")],
+            })
+        })
+    }
 }
 
 /// 저장 프로세스를 띄워 결과를 기다린다. 시간이 넘거나 에이전트를 끝내면 그 프로세스와 Excel을 끝낸다.
@@ -123,6 +138,7 @@ async fn run_child(exe: &Path, job: &SaveJob, stop: &mut watch::Receiver<bool>) 
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("저장 프로세스를 시작할 수 없습니다: {e}"))?;
+    job.send(SaveEvent::Started { worker: child.id() });
     if let Some(err) = child.stderr.take() {
         tokio::spawn(async move {
             let mut lines = BufReader::new(err).lines();
@@ -133,7 +149,7 @@ async fn run_child(exe: &Path, job: &SaveJob, stop: &mut watch::Receiver<bool>) 
     }
     let stdout = child.stdout.take().ok_or("저장 프로세스의 출력을 읽을 수 없습니다")?;
     let excel = Arc::new(AtomicU32::new(0));
-    let read = read_outcome(stdout, excel.clone());
+    let read = read_outcome(stdout, excel.clone(), job);
     let outcome = tokio::select! {
         r = tokio::time::timeout(EXCEL_TIMEOUT, read) => r.ok(),
         () = async { let _ = stop.wait_for(|s| *s).await; } => None,
@@ -161,13 +177,21 @@ async fn run_child(exe: &Path, job: &SaveJob, stop: &mut watch::Receiver<bool>) 
     }
 }
 
-/// 출력이 닫힐 때까지 읽는다. 결과 줄이 없으면 `None`.
-async fn read_outcome(stdout: tokio::process::ChildStdout, excel: Arc<AtomicU32>) -> Option<Result<String, String>> {
+/// 출력이 닫힐 때까지 읽는다(Excel 번호·단계는 `job`으로 알린다). 결과 줄이 없으면 `None`.
+async fn read_outcome(
+    stdout: tokio::process::ChildStdout,
+    excel: Arc<AtomicU32>,
+    job: &SaveJob,
+) -> Option<Result<String, String>> {
     let mut lines = BufReader::new(stdout).lines();
     let mut outcome = None;
     while let Ok(Some(line)) = lines.next_line().await {
         match serde_json::from_str::<WorkerMsg>(&line) {
-            Ok(WorkerMsg::Excel { pid }) => excel.store(pid, Ordering::SeqCst),
+            Ok(WorkerMsg::Excel { pid }) => {
+                excel.store(pid, Ordering::SeqCst);
+                job.send(SaveEvent::Excel { pid });
+            }
+            Ok(WorkerMsg::Step { step }) => job.send(SaveEvent::Step(step)),
             Ok(WorkerMsg::Saved { path, mismatched }) => {
                 if mismatched > 0 {
                     tracing::warn!("저장 뒤 다시 읽은 값이 다른 칸 {mismatched}개: {path}");
@@ -207,6 +231,19 @@ fn kill_excel(pid: u32) {
     }
 }
 
+/// excel-com의 저장 단계 → 관리 API의 저장 단계.
+fn step_of(stage: SaveStage) -> SaveStep {
+    match stage {
+        SaveStage::Copy => SaveStep::Copy,
+        SaveStage::Launch => SaveStep::Launch,
+        SaveStage::Open => SaveStep::Open,
+        SaveStage::Write => SaveStep::Write,
+        SaveStage::Save => SaveStep::Save,
+        SaveStage::Verify => SaveStep::Verify,
+        SaveStage::Close => SaveStep::Close,
+    }
+}
+
 /// 저장 프로세스(`merge-master-agent.exe --save-worker <취합 데이터> <원본> <저장할 파일>`): 숨은 Excel로 저장하고 결과를
 /// 표준 출력에 알린다. 돌려준 값은 프로세스 종료 코드.
 pub fn run_worker(data: &Path, source: &Path, out: &Path) -> i32 {
@@ -223,7 +260,14 @@ pub fn run_worker(data: &Path, source: &Path, out: &Path) -> i32 {
         let excel = ExcelThread::spawn().map_err(|e| format!("Excel 스레드를 시작할 수 없습니다: {e}"))?;
         let (source, out) = (source.to_path_buf(), out.to_path_buf());
         excel
-            .run(move |s| s.save_file_copy_multi_with(&source, &plans, &out, &mut |pid| say(&WorkerMsg::Excel { pid })))
+            .run(move |s| {
+                s.save_file_copy_multi_with(&source, &plans, &out, &mut |p| {
+                    say(&match p {
+                        SaveProgress::Excel(pid) => WorkerMsg::Excel { pid },
+                        SaveProgress::Stage(stage) => WorkerMsg::Step { step: step_of(stage) },
+                    });
+                })
+            })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
     })();

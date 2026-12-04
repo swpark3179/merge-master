@@ -9,6 +9,9 @@
 //!   ([`Agent::host_saved`]).
 //! - 다시 켜면([`Agent::restore`]): 서비스 중이던 것은 다시 공개하고, 꺼진 사이 마감이 지났으면 바로 저장한다. 기록 파일이
 //!   손상되어 되살릴 수 없으면 가장 최근 백업으로 되살린다.
+//! - 저장 감시([`crate::save_watch`]): 엑셀 저장이 1분 넘게 끝나지 않으면 '저장 지연'으로 알리고(에이전트 PC의 DRM 로그인 등을
+//!   확인하라는 안내 — 관리자 앱·트레이), 지연·실패한 때부터 서비스별 진단 로그(`logs\save-diag\<id>.log`)를 남긴다.
+//! - 트레이 목록([`Agent::tray_overview`])에서는 끝난 지 하루가 지난 서비스를 뺀다(폴더·상태는 14일까지 그대로).
 //! - 백업([`crate::backup`]): 서비스 중에는 1시간마다(그사이 입력이 있었을 때만) 기록 파일의 사본을 남기고 최근 3개만 둔다.
 //!   트레이에서 특정 백업을 엑셀로 저장할 수 있다([`Agent::export_backup`] — 이 PC에 Excel이 있을 때).
 //! - 참여자: 명단 밖에서도 입력한 이름 그대로 들어온다(자동 승인 — 관리자가 승인하지 못할 수 있다).
@@ -20,14 +23,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use agent_protocol::link::LinkState;
 use agent_protocol::save_data::SaveData;
 use agent_protocol::{
-    AgentInfo, Approve, Created, FolderList, HostSaved, MIN_LEAD_MINUTES, PROTOCOL, Package, ServiceState,
+    AgentInfo, Approve, Created, FolderList, HostSaved, MIN_LEAD_MINUTES, PROTOCOL, Package, SaveStep, ServiceState,
     ServiceStatus, StatusItem, StatusQuery, check_deadline, check_name, extension,
 };
 use chrono::{NaiveDateTime, TimeZone};
@@ -45,6 +48,7 @@ use crate::backup::{self, BackupFile};
 use crate::engine::{Engine, SaveJob};
 use crate::paths;
 use crate::record::{Record, STORE_FILE};
+use crate::save_watch;
 use crate::service::{Service, View};
 use crate::settings::{Settings, write_synced};
 
@@ -57,6 +61,9 @@ pub fn system_clock() -> Clock {
 
 /// 끝낸 서비스 폴더를 남겨 두는 날 수(저장한 엑셀은 건드리지 않는다). 백업도 그 폴더 안이라 함께 지워진다.
 pub const KEEP_FINISHED_DAYS: i64 = 14;
+
+/// 트레이 서비스 목록에 끝난 서비스를 보이는 시간(끝난 때부터 하루 — 그 뒤로는 목록에서만 뺀다).
+pub const TRAY_KEEP_FINISHED_MS: i64 = 86_400_000;
 
 /// 백업을 엑셀로 저장할 때 쓰는 작업 폴더(데이터 폴더 안, 끝나면 지운다).
 const EXPORT_DIR: &str = "export";
@@ -71,6 +78,10 @@ pub struct AgentOptions {
     /// 저장에 실패하면 다시 해 볼 간격과 모두 몇 번 해 볼지.
     pub retry_delay: Duration,
     pub max_attempts: u32,
+    /// 엑셀 저장이 이만큼 끝나지 않으면 '저장 지연'으로 알리고 진단 로그를 남긴다([`crate::save_watch`]).
+    pub slow_after: Duration,
+    /// 진단 로그 스냅숏 간격.
+    pub diag_every: Duration,
 }
 
 /// 관리 API 오류(상태 코드 + 한국어 문구).
@@ -122,6 +133,14 @@ pub struct Overview {
     pub dir: PathBuf,
     /// 다시 켤 때 기록 파일이 손상되어 이 시각의 백업으로 되살렸다.
     pub restored_from_ms: Option<i64>,
+    /// 끝난 시각(끝났을 때).
+    pub finished_at_ms: Option<i64>,
+    /// 엑셀 저장이 1분 넘게 끝나지 않는다.
+    pub save_slow: bool,
+    /// 지금 엑셀 저장 단계(저장 중일 때).
+    pub save_step: Option<SaveStep>,
+    /// 저장 진단 로그(남긴 적이 있으면).
+    pub diag_log: Option<PathBuf>,
 }
 
 pub struct Agent {
@@ -139,6 +158,8 @@ pub struct Agent {
     ip_names_path: PathBuf,
     /// 에이전트를 끝내는 중(관리자 연결을 닫는다).
     stopping: watch::Sender<bool>,
+    /// 지난 [`Agent::tick`] 시각(끝난 서비스가 트레이 목록에서 빠지는 때를 알아챈다).
+    last_tick_ms: AtomicI64,
 }
 
 /// 에이전트 PC의 IP 명단 파일 이름(데이터 폴더).
@@ -160,6 +181,7 @@ impl Agent {
             }),
             Err(_) => IpNames::default(),
         };
+        let last_tick_ms = AtomicI64::new(local_ms((opts.clock)()));
         Arc::new(Agent {
             opts,
             settings_path,
@@ -172,6 +194,7 @@ impl Agent {
             ip_names: RwLock::new(ip_names),
             ip_names_path,
             stopping: watch::channel(false).0,
+            last_tick_ms,
         })
     }
 
@@ -230,7 +253,7 @@ impl Agent {
         self.changes.subscribe()
     }
 
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         self.changes.send_modify(|n| *n += 1);
     }
 
@@ -239,11 +262,27 @@ impl Agent {
         self.stopping.subscribe()
     }
 
-    fn now(&self) -> NaiveDateTime {
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    pub(crate) fn engine(&self) -> Arc<dyn Engine> {
+        self.opts.engine.clone()
+    }
+
+    pub(crate) fn slow_after(&self) -> Duration {
+        self.opts.slow_after
+    }
+
+    pub(crate) fn diag_every(&self) -> Duration {
+        self.opts.diag_every
+    }
+
+    pub(crate) fn now(&self) -> NaiveDateTime {
         (self.opts.clock)()
     }
 
-    fn now_ms(&self) -> i64 {
+    pub(crate) fn now_ms(&self) -> i64 {
         local_ms(self.now())
     }
 
@@ -320,6 +359,8 @@ impl Agent {
             .iter()
             .map(|s| {
                 let r = s.record();
+                let run = s.save_run();
+                let diag = self.diag_log_path(&s.id);
                 Overview {
                     id: s.id.clone(),
                     title: r.manifest.title.clone(),
@@ -331,9 +372,22 @@ impl Agent {
                     saved_on_host: r.saved_on_host,
                     dir: s.dir.clone(),
                     restored_from_ms: r.restored_from_ms,
+                    finished_at_ms: r.finished_at_ms,
+                    save_slow: run.as_ref().is_some_and(|x| x.slow),
+                    save_step: run.map(|x| x.step),
+                    diag_log: diag.is_file().then_some(diag),
                 }
             })
             .collect()
+    }
+
+    /// 트레이 서비스 목록: 끝난 지 하루([`TRAY_KEEP_FINISHED_MS`])가 지난 서비스(저장함·저장 없이 끝냄)는 뺀다. 저장 실패·관리자
+    /// 저장 대기는 조치가 필요해 그대로 둔다. 관리 API·서비스 폴더는 그대로다(끝난 서비스 폴더는 14일 뒤 지운다).
+    pub fn tray_overview(&self) -> Vec<Overview> {
+        let now = self.now_ms();
+        let ended =
+            self.all().iter().filter(|s| expired(&s.record(), now)).map(|s| s.id.clone()).collect::<HashSet<_>>();
+        self.overview().into_iter().filter(|o| !ended.contains(&o.id)).collect()
     }
 
     // ------------------------------------------------------------------ 받기
@@ -419,6 +473,13 @@ impl Agent {
         match self.open(&svc_dir, record).await {
             Ok(service) => {
                 tracing::info!(id = %service.id, slug, from = %m.host_pc, "서비스를 받았습니다: {}", m.title);
+                let src = service.source_path();
+                let text = save_watch::describe_source(&src);
+                if text.contains("DRM") {
+                    tracing::warn!(id = %service.id, "넘겨받은 원본: {text}. 마감 저장 때 이 PC가 DRM에 로그인되어 있어야 할 수 있습니다");
+                } else {
+                    tracing::info!(id = %service.id, "넘겨받은 원본: {text}");
+                }
                 let created = self.view(|v| service.created(v));
                 self.services.lock().unwrap().insert(service.id.clone(), service);
                 self.refresh_ip_names();
@@ -785,6 +846,8 @@ impl Agent {
             self.changed();
             return;
         }
+        // 앞 시도가 실패했으면(오류가 남아 있으면) 이번 시도는 처음부터 진단 로그를 남긴다.
+        let diag_from_start = s.record().last_error.is_some();
         let r = s.update(|r| r.excel_started_ms = Some(local_ms((self.opts.clock)())));
         self.changed();
         let result = async {
@@ -793,7 +856,7 @@ impl Agent {
             }
             let out = paths::unique_file(&r.output_path);
             paths::check_length(&out)?;
-            self.opts.engine.save(SaveJob { data: s.result_path(), source: s.source_path(), out }).await
+            self.watch_save(&s, SaveJob::new(s.result_path(), s.source_path(), out), diag_from_start).await
         }
         .await;
         match result {
@@ -1003,9 +1066,13 @@ impl Agent {
     pub fn tick(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
         let now = self.now();
         let now_ms = local_ms(now);
+        let prev_ms = self.last_tick_ms.swap(now_ms, Ordering::SeqCst);
         let mut started = Vec::new();
+        let mut list_changed = false;
         for s in self.all() {
             let r = s.record();
+            // 끝난 지 하루가 되어 트레이 목록에서 빠진다: 메뉴를 다시 그리게 알린다(한 번).
+            list_changed |= expired(&r, now_ms) && !expired(&r, prev_ms);
             let due = match r.state {
                 ServiceState::Running => parse_deadline(&r.manifest.deadline).is_some_and(|d| now >= d),
                 ServiceState::Saving => r.next_try_ms.is_some_and(|t| now_ms >= t),
@@ -1029,6 +1096,9 @@ impl Agent {
                 s.update(|r| r.next_try_ms = None);
             }
             started.push(tokio::spawn(self.clone().run_save(s)));
+        }
+        if list_changed {
+            self.changed();
         }
         started
     }
@@ -1149,7 +1219,7 @@ impl Agent {
             .await
             .map_err(|e| AgentError::internal(e.to_string()))?
             .map_err(|e| AgentError::internal(format!("취합 데이터를 쓸 수 없습니다: {e}")))?;
-        self.opts.engine.save(SaveJob { data: path, source: s.source_path(), out }).await.map_err(AgentError::internal)
+        self.opts.engine.save(SaveJob::new(path, s.source_path(), out)).await.map_err(AgentError::internal)
     }
 
     /// 1초마다 [`Agent::tick`].
@@ -1174,6 +1244,10 @@ impl Agent {
         // 앞 판(서비스 중 수식 계산)이 남긴 계산 사본, 백업을 엑셀로 저장하다 꺼져 남은 작업 폴더.
         let _ = std::fs::remove_dir_all(self.opts.data_dir.join("calc"));
         let _ = std::fs::remove_dir_all(self.opts.data_dir.join(EXPORT_DIR));
+        save_watch::prune_diag(
+            &self.opts.data_dir.join("logs").join(save_watch::DIAG_DIR),
+            Duration::from_secs(KEEP_FINISHED_DAYS as u64 * 86_400),
+        );
         let Ok(entries) = std::fs::read_dir(self.services_dir()) else { return };
         let now = self.now();
         let now_ms = local_ms(now);
@@ -1291,6 +1365,12 @@ impl Agent {
         }
         self.opts.engine.shutdown().await;
     }
+}
+
+/// 끝난 지 하루가 지나 트레이 목록에서 뺄 서비스인가(`now_ms` 시각에). 끝난 시각이 없으면 받은 시각으로 잰다.
+fn expired(r: &Record, now_ms: i64) -> bool {
+    r.state.finished()
+        && now_ms - r.finished_at_ms.or(r.saved_at_ms).unwrap_or(r.created_at_ms) >= TRAY_KEEP_FINISHED_MS
 }
 
 /// 남긴 취합 데이터 파일을 지운다(없으면 그만).

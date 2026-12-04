@@ -22,4 +22,4 @@ pub use reader::{ImportItems, MAX_CELLS, ReadOptions, ReadProgress, ReadStage, R
 pub use session::{ExcelStatus, OrphanReport, Session, WorkbookInfo};
 pub use thread::ExcelThread;
 pub use variant::{Grid, Var};
-pub use writer::{HISTORY_SHEET, SaveReport, SourceStatus};
+pub use writer::{HISTORY_SHEET, SaveProgress, SaveReport, SaveStage, SourceStatus};
