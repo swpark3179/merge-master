@@ -6,7 +6,7 @@
 //!   관리자 연결 [`host_link`] 포함)를 함께 둔다.
 //! - 데이터 폴더(`%LOCALAPPDATA%\merge-master-agent`): `agent.json`(설정), `ip-names.json`(에이전트 PC의 IP 명단),
 //!   `services\<id>\`(서비스마다 기록 파일·원본·상태·취합 데이터, `backups\` 1시간마다 남기는 기록 파일 사본 최근 3개 —
-//!   [`backup`]), `logs\`, `webview\`(IP 명단 창).
+//!   [`backup`]), `logs\`(`agent.log`, `save-diag\<id>.log` 저장 진단 로그 — [`save_watch`]), `webview\`(IP 명단 창).
 //! - 플랫폼과 상관없는 부분(관리 API·서비스·마감·되살리기·경로)은 Linux에서도 시험한다([`FakeEngine`]).
 
 pub mod admin;
@@ -21,7 +21,10 @@ pub mod excel;
 pub mod host_link;
 pub mod logging;
 pub mod paths;
+#[cfg(windows)]
+pub mod probe;
 pub mod record;
+pub mod save_watch;
 pub mod service;
 pub mod settings;
 #[cfg(windows)]
@@ -48,6 +51,10 @@ pub struct StartOptions {
     pub clock: Clock,
     pub retry_delay: Duration,
     pub max_attempts: u32,
+    /// 엑셀 저장이 이만큼 끝나지 않으면 '저장 지연'(기본 1분 — [`save_watch`]).
+    pub slow_after: Duration,
+    /// 저장 진단 로그 스냅숏 간격(기본 30초).
+    pub diag_every: Duration,
     /// 1초마다 마감을 점검한다(시험은 끄고 [`Agent::tick`]을 직접 부른다).
     pub ticker: bool,
 }
@@ -62,6 +69,8 @@ impl StartOptions {
             clock: system_clock(),
             retry_delay: Duration::from_secs(60),
             max_attempts: 3,
+            slow_after: Duration::from_secs(60),
+            diag_every: Duration::from_secs(30),
             ticker: true,
         }
     }
@@ -99,6 +108,8 @@ pub async fn start(opts: StartOptions) -> Result<Running, String> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         retry_delay: opts.retry_delay,
         max_attempts: opts.max_attempts.max(1),
+        slow_after: opts.slow_after,
+        diag_every: opts.diag_every.max(Duration::from_millis(10)),
     });
     let port = opts.port.unwrap_or_else(|| agent.settings().port);
     let config = ServerConfig { bind: opts.bind, port, dev_admin: false };

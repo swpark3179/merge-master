@@ -1,7 +1,9 @@
 //! 트레이 아이콘과 메뉴(Windows). 메뉴는 서비스 목록·상태가 바뀔 때마다 다시 만든다.
 //!
 //! - 버전·주소(복사), 서비스 n개 / 저장 실패 n개, 진행 중인 서비스 ▸(주소 복사·지금 저장하고 끝내기·저장 없이 끝내기,
-//!   백업본을 엑셀로 저장 ▸ 백업 시각마다(이 PC에 Excel이 있을 때 — [`crate::backup`])·백업 폴더 열기)
+//!   백업본을 엑셀로 저장 ▸ 백업 시각마다(이 PC에 Excel이 있을 때 — [`crate::backup`])·백업 폴더 열기, 저장이 1분 넘게 끝나지
+//!   않으면 '저장 지연'과 DRM 로그인·대화 상자 확인 안내, 저장 진단 로그 보기 — [`crate::save_watch`]). 끝난 지 하루가 지난
+//!   서비스는 목록에서 뺀다([`Agent::tray_overview`]).
 //! - IP 명단 관리…(창, [`crate::admin_window`]), 기본 저장 폴더 표시·바꾸기·열기, Windows 시작 시 실행, 로그 폴더 열기,
 //!   설정 파일 열기, 끝내기
 //! - 서비스가 있는 동안 PC가 절전에 들어가지 않게 한다. 'Windows 시작 시 실행'은 처음 한 번 켜 둔다(재부팅해도 이어서
@@ -176,7 +178,11 @@ fn tooltip(agent: &Agent) -> String {
     let active = all.iter().filter(|o| !o.state.finished()).count();
     let failed = all.iter().filter(|o| o.state == ServiceState::Failed).count();
     let waiting = all.iter().filter(|o| o.state == ServiceState::AwaitingHost).count();
+    let slow = all.iter().filter(|o| o.save_slow).count();
     let mut t = format!("엑셀 취합 에이전트 · 서비스 {active}개");
+    if slow > 0 {
+        t.push_str(&format!(" · 저장 지연 {slow}개"));
+    }
     if waiting > 0 {
         t.push_str(&format!(" · 관리자 저장 대기 {waiting}개"));
     }
@@ -189,6 +195,7 @@ fn tooltip(agent: &Agent) -> String {
 fn state_label(o: &Overview) -> &'static str {
     match o.state {
         ServiceState::Running => "서비스 중",
+        ServiceState::Saving if o.save_slow => "저장 지연",
         ServiceState::Saving => "저장 중",
         ServiceState::Done => "저장함",
         ServiceState::Failed => "저장 실패",
@@ -208,7 +215,8 @@ fn menu(agent: &Agent) -> Menu {
     let m = Menu::new();
     let info = agent.info();
     let settings = agent.settings();
-    let all = agent.overview();
+    // 끝난 지 하루가 지난 서비스는 목록에서 뺀다(개수는 진행 중·대기·실패만 세므로 그대로).
+    let all = agent.tray_overview();
     let disabled = |text: String| MenuItem::new(text, false, None);
     let _ = m.append(&disabled(format!("엑셀 취합 에이전트 v{}", agent.version())));
     let url = info.urls.first().cloned().unwrap_or_default();
@@ -243,6 +251,11 @@ fn menu(agent: &Agent) -> Menu {
                 ));
             }
             let _ = sub.append(&disabled(format!("저장할 곳: {}", o.output_path)));
+            if o.save_slow {
+                let step = o.save_step.map_or("", |s| s.label());
+                let _ = sub.append(&disabled(format!("엑셀 저장이 1분 넘게 끝나지 않습니다({step})")));
+                let _ = sub.append(&disabled("DRM에 로그인되어 있는지, DRM·Excel 창이 떠 있는지 확인해 주세요".into()));
+            }
             match o.state {
                 ServiceState::Running => {
                     let _ = sub.append(&MenuItem::with_id(
@@ -290,6 +303,10 @@ fn menu(agent: &Agent) -> Menu {
                 _ => {}
             }
             backup_items(&sub, agent, o, info.excel);
+            if o.diag_log.is_some() {
+                let _ = sub.append(&PredefinedMenuItem::separator());
+                let _ = sub.append(&MenuItem::with_id(format!("svc-diag:{}", o.id), "저장 진단 로그 보기", true, None));
+            }
             let _ = list.append(&sub);
         }
         let _ = m.append(&list);
@@ -430,6 +447,11 @@ fn on_menu(agent: &Arc<Agent>, rt: &tokio::runtime::Runtime, proxy: &EventLoopPr
                     }
                 }
                 "svc-dir" => win::reveal(&o.dir),
+                "svc-diag" => {
+                    if let Some(p) = &o.diag_log {
+                        win::open_file(p);
+                    }
+                }
                 "svc-bakdir" => win::reveal(&crate::backup::dir(&o.dir)),
                 "svc-cancel" => {
                     let ask = if o.state == ServiceState::AwaitingHost {

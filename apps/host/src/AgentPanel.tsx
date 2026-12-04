@@ -1,4 +1,4 @@
-import type { AgentServiceView, ServiceState } from "@mm/shared";
+import type { AgentServiceView, SaveStep, ServiceState, ServiceStatus } from "@mm/shared";
 import { formatDeadline, remainingAt, remainingTick } from "@mm/shared";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
@@ -14,11 +14,30 @@ export const STATE_LABEL: Record<ServiceState, string> = {
   cancelled: "저장 없이 끝냄",
 };
 
+/** 에이전트 PC의 엑셀 저장 단계. */
+export const SAVE_STEP_LABEL: Record<SaveStep, string> = {
+  waiting: "다른 저장이 끝나기를 기다리는 중",
+  starting: "저장 프로세스를 띄우는 중",
+  copy: "원본을 복사하는 중",
+  launch: "Excel을 띄우는 중",
+  open: "통합문서를 여는 중",
+  write: "값을 쓰는 중",
+  save: "저장하는 중",
+  verify: "저장한 값을 확인하는 중",
+  close: "통합문서를 닫는 중",
+};
+
 /** 사이드바 한 줄의 상태 글자. */
 export function agentStateLabel(v: AgentServiceView): string {
   if (v.pending) return "넘기는 중";
   if (!v.status) return v.reachable ? "확인하는 중" : "연결 안 됨";
+  if (v.status.state === "saving" && v.status.saveSlow) return "저장 지연";
   return STATE_LABEL[v.status.state];
+}
+
+/** 엑셀 저장이 끝나지 않은 시간(에이전트 시각, 분 — 적어도 1). */
+function slowMinutes(s: ServiceStatus): number {
+  return s.saveStartedMs ? Math.max(1, Math.floor((s.nowMs - s.saveStartedMs) / 60_000)) : 1;
 }
 
 function time(ms: number | undefined): string {
@@ -198,6 +217,20 @@ export function AgentPanel({ view, toast, onForgotten }: Props) {
                   에이전트 PC에 Excel이 없어요. 마감 때 취합 데이터를 남겨 두면 이 앱이 접속할 때 이 PC에서 저장해요.
                 </div>
               )}
+              {state === "saving" && s.saveSlow && (
+                <div className="warn small" role="status">
+                  에이전트 PC({view.agentName || view.addr})에서 엑셀 저장이 {slowMinutes(s)}분 넘게 끝나지 않고 있어요
+                  {s.saveStep ? `(지금: ${SAVE_STEP_LABEL[s.saveStep]})` : ""}. 에이전트 PC가 DRM에 로그인되어 있지
+                  않으면 Excel이 파일을 열지 못하고 멈출 수 있어요. <b>에이전트 PC에 직접 가서</b> DRM 로그인 창이나
+                  Excel 대화 상자가 떠 있는지 확인해 주세요. 10분 안에 끝나지 않으면 저장을 그만두고 다시 시도해요.
+                  자세한 기록은 에이전트 PC의 트레이 → 서비스 → ‘저장 진단 로그 보기’에 남아요.
+                </div>
+              )}
+              {state === "saving" && s.saveStep === "waiting" && (
+                <div className="muted small">
+                  에이전트 PC에서 다른 저장이 끝나기를 기다리는 중이에요(Excel 저장은 한 번에 하나씩 해요).
+                </div>
+              )}
               {s.lastError && (
                 <div className="warn small">
                   저장 {s.attempts}번 시도 · 마지막 오류: {s.lastError}
@@ -209,6 +242,8 @@ export function AgentPanel({ view, toast, onForgotten }: Props) {
                   {s.excel ? "에이전트 PC에서 엑셀로 저장하지 못했어요." : "에이전트 PC에 Excel이 없어요."} 취합한
                   데이터는 에이전트 PC에 남아 있어요{view.resultHere ? "(이 PC에도 받아 두었어요)" : ""}. ‘이 PC에
                   저장’으로 저장하면 에이전트의 데이터를 지우고 끝냅니다.
+                  {s.excel &&
+                    " 에이전트 PC가 DRM에 로그인되어 있지 않으면 저장하지 못할 수 있어요 — 에이전트 PC에서 확인한 뒤 ‘에이전트 PC에서 다시 저장’을 눌러 보세요."}
                 </div>
               )}
               {view.savedHere && (

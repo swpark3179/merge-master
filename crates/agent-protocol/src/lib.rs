@@ -177,6 +177,48 @@ impl ServiceState {
     }
 }
 
+/// 에이전트 PC에서 엑셀로 저장하는 단계(저장 프로세스가 알린다 — 멈추면 어디서 멈췄는지 보인다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SaveStep {
+    /// 다른 저장이 끝나기를 기다린다(Excel 저장은 한 번에 하나).
+    Waiting,
+    /// 저장 프로세스를 띄웠다.
+    Starting,
+    /// 원본을 저장할 곳으로 복사한다.
+    Copy,
+    /// 숨은 Excel을 띄운다.
+    Launch,
+    /// 통합문서를 연다(DRM 로그인이 안 되어 있으면 여기서 멈추거나 실패할 수 있다).
+    Open,
+    /// 값을 쓴다.
+    Write,
+    /// 저장한다.
+    Save,
+    /// 저장한 값을 다시 읽어 확인한다.
+    Verify,
+    /// 통합문서를 닫는다.
+    Close,
+}
+
+impl SaveStep {
+    /// 한국어 이름(로그·트레이).
+    pub fn label(self) -> &'static str {
+        match self {
+            SaveStep::Waiting => "다른 저장이 끝나기를 기다리는 중",
+            SaveStep::Starting => "저장 프로세스를 띄우는 중",
+            SaveStep::Copy => "원본을 복사하는 중",
+            SaveStep::Launch => "Excel을 띄우는 중",
+            SaveStep::Open => "통합문서를 여는 중",
+            SaveStep::Write => "값을 쓰는 중",
+            SaveStep::Save => "저장하는 중",
+            SaveStep::Verify => "저장한 값을 확인하는 중",
+            SaveStep::Close => "통합문서를 닫는 중",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PendingPerson {
@@ -235,6 +277,17 @@ pub struct ServiceStatus {
     pub last_chat_ms: Option<i64>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
+    /// 에이전트 PC에서 이번 엑셀 저장(저장 프로세스)을 시작한 시각(에이전트 PC 시각, 저장 중일 때만).
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub save_started_ms: Option<i64>,
+    /// 지금 엑셀 저장 단계(저장 중일 때만).
+    #[serde(default)]
+    #[ts(optional)]
+    pub save_step: Option<SaveStep>,
+    /// 엑셀 저장이 1분 넘게 끝나지 않는다(에이전트 PC의 DRM 로그인 등을 확인할 때다).
+    #[serde(default)]
+    pub save_slow: bool,
 }
 
 impl ServiceStatus {

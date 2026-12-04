@@ -111,6 +111,7 @@ export type { SaveInfo } from "./SaveInfo";
 export type { SaveOptions } from "./SaveOptions";
 export type { SaveReport } from "./SaveReport";
 export type { SaveResult } from "./SaveResult";
+export type { SaveStep } from "./SaveStep";
 export type { SaveSummary } from "./SaveSummary";
 export type { SaveTarget } from "./SaveTarget";
 export type { ServerMsg } from "./ServerMsg";

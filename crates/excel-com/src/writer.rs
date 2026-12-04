@@ -79,6 +79,34 @@ pub struct SaveReport {
     pub ms: u64,
 }
 
+/// 파일 사본 저장([`Session::save_file_copy_multi_with`])이 지나는 단계. 각 단계를 시작하기 직전에 알린다(에이전트가 저장이 어디서
+/// 멈췄는지 — 예: DRM 로그인이 안 되어 통합문서를 여는 데서 — 진단 로그에 남긴다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveStage {
+    /// 원본 파일을 저장할 곳으로 복사.
+    Copy,
+    /// 숨은 Excel 띄우기.
+    Launch,
+    /// 복사본 열기(`Workbooks.Open`).
+    Open,
+    /// 값·서식 쓰기.
+    Write,
+    /// 저장(`Save`).
+    Save,
+    /// 저장한 값을 다시 읽어 확인.
+    Verify,
+    /// 닫기.
+    Close,
+}
+
+/// 파일 사본 저장이 알리는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveProgress {
+    /// 저장에 쓸 숨은 Excel을 띄웠다(프로세스 번호).
+    Excel(u32),
+    Stage(SaveStage),
+}
+
 /// `0xRRGGBB` → Excel `0x00BBGGRR`.
 fn rgb_to_bgr(rgb: u32) -> f64 {
     (((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)) as f64
@@ -427,11 +455,19 @@ fn sheets_of<'a>(book: &Dispatch, plans: &'a [(String, ExportPlan)]) -> Result<V
     plans.iter().map(|(name, plan)| Ok((sheet_of(book, name)?, plan))).collect()
 }
 
-/// 쓰고 저장한 뒤 시트마다 다시 읽어 확인한다.
-fn write_and_save(book: &Dispatch, plans: &[(String, ExportPlan)], report: &mut SaveReport) -> Result<()> {
+/// 쓰고 저장한 뒤 시트마다 다시 읽어 확인한다. 쓰기·저장·확인을 시작할 때 `on`으로 알린다.
+fn write_and_save(
+    book: &Dispatch,
+    plans: &[(String, ExportPlan)],
+    report: &mut SaveReport,
+    on: &mut dyn FnMut(SaveProgress),
+) -> Result<()> {
     let sheets = sheets_of(book, plans)?;
+    on(SaveProgress::Stage(SaveStage::Write));
     apply_all(book, &sheets, report)?;
+    on(SaveProgress::Stage(SaveStage::Save));
     book.call("Save", vec![])?;
+    on(SaveProgress::Stage(SaveStage::Verify));
     for (i, (ws, plan)) in sheets.iter().enumerate() {
         report.mismatched.extend(verify(i as u32, ws, plan)?);
     }
@@ -512,7 +548,7 @@ impl Session {
             ));
         }
         let mut report = SaveReport { path: book.get_string("FullName")?, ..Default::default() };
-        write_and_save(&book, plans, &mut report)?;
+        write_and_save(&book, plans, &mut report, &mut |_| {})?;
         report.ms = started.elapsed().as_millis() as u64;
         Ok(report)
     }
@@ -569,14 +605,14 @@ impl Session {
         self.save_file_copy_multi_with(source, plans, path, &mut |_| {})
     }
 
-    /// [`Session::save_file_copy_multi`]와 같되, 저장에 쓸 숨은 Excel을 띄우면 그 프로세스 번호를 `on_excel`로 알린다
-    /// (에이전트의 저장 프로세스가 멈추면 부모가 그 Excel까지 끝낼 수 있게).
+    /// [`Session::save_file_copy_multi`]와 같되, 단계마다([`SaveStage`]) 그리고 저장에 쓸 숨은 Excel을 띄우면 그 프로세스 번호를
+    /// `on`으로 알린다(에이전트의 저장 프로세스가 멈추면 부모가 그 Excel까지 끝내고, 어디서 멈췄는지 남길 수 있게).
     pub fn save_file_copy_multi_with(
         &mut self,
         source: &Path,
         plans: &[(String, ExportPlan)],
         path: &Path,
-        on_excel: &mut dyn FnMut(u32),
+        on: &mut dyn FnMut(SaveProgress),
     ) -> Result<SaveReport> {
         let started = std::time::Instant::now();
         let want = extension(&source.to_string_lossy());
@@ -589,37 +625,41 @@ impl Session {
         if full.to_string_lossy().eq_ignore_ascii_case(&src.to_string_lossy()) {
             return Err(ExcelError::Type("원본과 다른 파일 이름을 골라 주세요".into()));
         }
+        on(SaveProgress::Stage(SaveStage::Copy));
         std::fs::copy(&src, &full).map_err(|e| ExcelError::Type(format!("원본을 복사할 수 없습니다: {e}")))?;
-        write_copy(&full, plans, started, on_excel)
+        write_copy(&full, plans, started, on)
     }
 }
 
-/// 복사해 둔 파일(`full`)을 별도의 숨은 Excel에서 열어 쓰고 저장한다. 실패하면 그 파일을 지운다. 띄운 Excel의 프로세스
-/// 번호는 `on_excel`로 알린다.
+/// 복사해 둔 파일(`full`)을 별도의 숨은 Excel에서 열어 쓰고 저장한다. 실패하면 그 파일을 지운다. 단계와 띄운 Excel의
+/// 프로세스 번호는 `on`으로 알린다.
 fn write_copy(
     full: &Path,
     plans: &[(String, ExportPlan)],
     started: std::time::Instant,
-    on_excel: &mut dyn FnMut(u32),
+    on: &mut dyn FnMut(SaveProgress),
 ) -> Result<SaveReport> {
     let full_text = full.to_string_lossy().to_string();
     let result = (|| -> Result<SaveReport> {
+        on(SaveProgress::Stage(SaveStage::Launch));
         let app = create_excel()?;
         if let Some(pid) = excel_pid(&app) {
-            on_excel(pid);
+            on(SaveProgress::Excel(pid));
         }
         let run = (|| -> Result<SaveReport> {
             app.put("Visible", Var::bool(false))?;
             app.put("DisplayAlerts", Var::bool(false))?;
             let _ = app.put("AutomationSecurity", Var::i32(MSO_AUTOMATION_SECURITY_FORCE_DISABLE));
+            on(SaveProgress::Stage(SaveStage::Open));
             let book = app
                 .obj("Workbooks")?
                 .obj_call("Open", vec![Var::str(&full_text), Var::i32(0) /* UpdateLinks: 안 함 */, Var::bool(false)])?;
             let saved = (|| -> Result<SaveReport> {
                 let mut report = SaveReport { path: full_text.clone(), ..Default::default() };
-                write_and_save(&book, plans, &mut report)?;
+                write_and_save(&book, plans, &mut report, on)?;
                 Ok(report)
             })();
+            on(SaveProgress::Stage(SaveStage::Close));
             let _ = book.call("Close", vec![Var::bool(false)]);
             saved
         })();
